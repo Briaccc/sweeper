@@ -943,6 +943,49 @@ check("le réactiver : identifiants conservés, reconnecté",
 server2.shutdown()
 
 # ==========================================================================
+section("G. Démarrage avant les services : le passage automatique repart seul")
+# ==========================================================================
+
+# after a reboot, sweeper may be up before Radarr: the first inventory fails
+CFG4 = TMP / "config-early-start.toml"
+good_text = config_module.load(CFG).config_path.read_text().replace("enabled = false\ninterval_minutes", "enabled = true\ninterval_minutes")
+early_text = good_text.replace(f'url = "{radarr.url}"', f'url = "http://127.0.0.1:{dead}"')
+assert early_text != good_text
+CFG4.write_text(early_text)
+state4 = web.State(config_module.load(CFG4))
+check("cas de test : passage automatique activé", state4.config.schedule.enabled)
+try:
+    state4.refresh()
+except Exception:  # noqa: BLE001 — expected: Radarr unreachable
+    pass
+
+
+def settle(job4) -> None:
+    for _ in range(300):
+        if job4.finished:
+            return
+        time.sleep(0.2)
+    raise TimeoutError(job4.label)
+
+
+known = {j4.id for j4 in state4.jobs.recent()}
+web._scheduler_tick(state4)
+check("services injoignables : aucun passage à vide, nouvel essai plus tard",
+      {j4.id for j4 in state4.jobs.recent()} == known and state4.last_scheduled == 0.0 and state4.error)
+manual = state4.jobs.submit("planifié", "test", 0, state4.run_scheduled)
+settle(manual)
+check("« lancer maintenant » dans cet état : l'erreur est rapportée, pas un faux succès", manual.error, manual.error)
+CFG4.write_text(good_text)   # Radarr is up now
+web._scheduler_tick(state4)
+fresh = [j4 for j4 in state4.jobs.recent() if j4.id not in known and j4.id != manual.id]
+check("services revenus : un passage démarre sans ouvrir l'interface", len(fresh) == 1, len(fresh))
+if fresh:
+    settle(fresh[0])
+    check("… il aboutit et arme le suivant", fresh[0].error is None and state4.last_scheduled > 0 and state4.engine is not None, fresh[0].error)
+    web._scheduler_tick(state4)
+    check("… pas de second passage avant l'intervalle", len(state4.jobs.recent()) and state4.jobs.recent()[0].id == fresh[0].id)
+
+# ==========================================================================
 section("D. Contrat avec les services")
 # ==========================================================================
 

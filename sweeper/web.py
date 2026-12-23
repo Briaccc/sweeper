@@ -144,10 +144,10 @@ class State:
 
     def run_scheduled(self, job) -> None:
         """One automatic pass: the queue first, then idle batches, then the rules."""
+        if self.engine is None:
+            self.refresh()   # the start-up inventory failed; a new failure is the job's error
         schedule = self.config.schedule
         engine = self.engine
-        if engine is None:
-            return
         if schedule.apply_watchlist:
             media = self.due_media()
             orphan_groups = self.due_orphans()
@@ -1326,6 +1326,26 @@ class Handler(BaseHTTPRequestHandler):
         self._send({"ok": True, "films": len(movie_ids), "séries": len(series_ids)})
 
 
+def _scheduler_tick(state: State) -> None:
+    """Start an automatic pass if one is due and nothing else is running."""
+    schedule = state.config.schedule
+    if not schedule.enabled:
+        return
+    due = state.last_scheduled + schedule.interval_minutes * 60
+    if time.time() < due:
+        return
+    if state.jobs.current() is not None:
+        return
+    if state.engine is None:
+        # sweeper started before the applications (a reboot, typically): try
+        # again every minute until they answer, without logging an empty job
+        try:
+            state.refresh()
+        except Exception:  # noqa: BLE001 — kept in state.error, shown in the UI
+            return
+    state.jobs.submit("planifié", t("passage automatique"), 0, state.run_scheduled)
+
+
 def _scheduler_loop(state: State) -> None:
     """Wake up every minute; act only once the interval has elapsed.
 
@@ -1335,17 +1355,7 @@ def _scheduler_loop(state: State) -> None:
     while True:
         time.sleep(60)
         try:
-            schedule = state.config.schedule
-            if not schedule.enabled:
-                continue
-            due = state.last_scheduled + schedule.interval_minutes * 60
-            if time.time() < due:
-                continue
-            if state.jobs.current() is not None:
-                continue
-            state.jobs.submit(
-                "planifié", t("passage automatique"), 0, state.run_scheduled
-            )
+            _scheduler_tick(state)
         except Exception as error:  # noqa: BLE001 — the scheduler must never die
             print("  " + t("planificateur : {error}", error=f"{type(error).__name__}: {error}"))
 
